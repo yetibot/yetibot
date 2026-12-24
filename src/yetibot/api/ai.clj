@@ -313,11 +313,21 @@
             (with-meta prepared (assoc (meta prepared) ::configured-signature
                                        (execution/provider-signature provider)))))
         (catch Exception e
-          (throw (ex-info
-                   "Zen text model routing is unavailable. No inference was sent."
-                   {:ai/error true :ai/request-not-sent true
-                    :ai/error-code (or (:ai/error-code (ex-data e))
-                                       :routing-unavailable)}))))
+          (let [data (ex-data e)
+                diagnostic (:ai/diagnostic data)]
+            (throw (ex-info
+                     "Zen text model routing is unavailable. No inference was sent."
+                     (cond-> {:ai/error true :ai/request-not-sent true
+                              :ai/error-code (or (:ai/error-code data)
+                                                 :routing-unavailable)}
+                       diagnostic
+                       (assoc :ai/diagnostic
+                              (merge (diagnostics/safe-error-fields diagnostic)
+                                     {:provider :zen :endpoint :models
+                                      :status (diagnostics/status (:status diagnostic))
+                                      :failure (if (contains? #{:http :transport}
+                                                               (:failure diagnostic))
+                                                 (:failure diagnostic) :unrecognized)}))))))))
       provider)))
 
 (defn- cloudflare-messages [messages]
