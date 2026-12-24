@@ -12,8 +12,10 @@
             [yetibot.commands.zen]
             [yetibot.core.commands.collections]
             [yetibot.core.util.http :as core-http]
+            [yetibot.core.util.public-result :as public]
             [yetibot.models.ai-context :as context]
             [yetibot.models.ai-provider-catalog :as catalog]
+            [yetibot.models.ai-model-tools :as model-tools]
             [yetibot.test.support.ai-execution :as execution]))
 
 (def zen {:name "zen" :url "https://opencode.ai/inference/openai/v1"
@@ -35,6 +37,13 @@
                          (java.io.ByteArrayInputStream.
                            (.getBytes (json/generate-string body) "UTF-8"))
                          body)})))
+
+(defn command-with-error [command]
+  (let [error (atom nil)
+        result (binding [public/*capture* #(when-let [e (:public-error %)]
+                                            (reset! error e))]
+                 (execution/run-registered-command execution/request command))]
+    [result @error]))
 
 (facts "Zen model discovery uses the catalog, not the chat models endpoint"
   (with-redefs [http/get
@@ -148,6 +157,111 @@
         (:native-tools provider) => []
         (:max-output-tokens options) => 32768
         (count @calls) => 1))))
+
+(fact "Google-native-only Zen models report unsupported text APIs, not missing configuration"
+  (let [posts (atom 0)
+        google {:id "gemini-4-neon" :type "chat"
+                :modalities {:input ["text"] :output ["text"]}
+                :limit {:context 1048576 :output 65536}
+                :api {:generate-content {} :interactions {}}}]
+    (with-redefs [ai/config (constantly settings)
+                  mcp/config (constantly {:servers []})
+                  http/get (fn [& _] {:status 200 :body {:data [google]}})
+                  context/messages (fn [& _] (throw (AssertionError. "No context read")))
+                  http/post (fn [& _] (swap! posts inc))]
+      (let [[result error] (command-with-error
+                             "zen --model gemini-4-neon private input | echo must-not-run")
+            text (str (:value result))]
+        @posts => 0
+        (get-in result [:data :isError]) => true
+        (get-in result [:data :unknownOutcome]) => false
+        (:code error) => "model-ineligible"
+        (string/includes? text "Chat Completions or Responses") => true
+        (string/includes? text "No inference request was sent") => true
+        (string/includes? text "Configure the zen") => false
+        (string/includes? (str result) "private input") => false
+        (string/includes? text "must-not-run") => false))))
+
+(fact "Zen routing preserves a catalog rejection without exposing upstream prose"
+  (let [posts (atom 0)]
+    (with-redefs [ai/config (constantly settings)
+                  mcp/config (constantly {:servers []})
+                  http/get (fn [& _] {:status 403 :body {:error {:message "zen-fixture-secret vendor prose"}}})
+                  http/post (fn [& _] (swap! posts inc))]
+      (doseq [command ["zen --model fixture-chat private input | echo must-not-run"
+                       "zen models | echo must-not-run"]]
+        (let [[result error] (command-with-error command)
+              text (str (:value result))]
+          @posts => 0
+          (get-in result [:data :isError]) => true
+          (:http_status error) => 403
+          (string/includes? text "HTTP 403") => true
+          (string/includes? text "Configure the zen") => false
+          (string/includes? (str result) "zen-fixture-secret") => false
+          (string/includes? (str result) "vendor prose") => false
+          (string/includes? text "must-not-run") => false)))))
+
+(fact "Zen routing keeps only closed catalog diagnostics, not exception payloads"
+  (with-redefs [ai/models (fn [& _]
+                           (throw (ex-info "zen-fixture-secret private vendor text"
+                                    {:ai/diagnostic {:status 401 :failure :http
+                                                     :error-class :authentication
+                                                     :error-code "zen-fixture-secret"
+                                                     :parameter :model
+                                                     :headers {"Authorization" "zen-fixture-secret"}}
+                                     :provider zen})))]
+    (let [e (try (ai/prepare-provider zen "fixture-chat")
+                 (catch Exception e e))]
+      (:ai/request-not-sent (ex-data e)) => true
+      (:ai/diagnostic (ex-data e))
+      => {:status 401 :failure :http :provider :zen :endpoint :models
+          :error-class :authentication :error-code :unrecognized :parameter :model}
+      (string/includes? (str e) "zen-fixture-secret") => false
+      (.getCause e) => nil)))
+
+(fact "unknown Zen failures never invent missing configuration or expose arbitrary fields"
+  (with-redefs [ai/config (constantly settings)
+                mcp/config (constantly {:servers []})
+                model-tools/chat!
+                (constantly {:isError true :unknownOutcome false
+                             :error-code :zen-fixture-secret
+                             :structuredContent {:error "zen-fixture-secret private input"
+                                                 :http_status "zen-fixture-secret"
+                                                 :error-class "zen-fixture-secret"
+                                                 :headers {"Authorization" "zen-fixture-secret"}}})]
+    (let [[result error] (command-with-error "zen private input | echo must-not-run")]
+      (:code error) => "unavailable"
+      (:error-class error) => "unrecognized"
+      (string/includes? (str error) "zen-fixture-secret") => false
+      (string/includes? (str (:value result)) "specific cause was not retained") => true
+      (string/includes? (str result) "zen-fixture-secret") => false
+      (string/includes? (str result) "private input") => false
+      (string/includes? (str (:value result)) "must-not-run") => false)))
+
+(fact "uncertain Zen delivery takes precedence over a rejection hint"
+  (with-redefs [ai/config (constantly settings)
+                mcp/config (constantly {:servers []})
+                model-tools/chat! (constantly {:isError true :unknownOutcome true
+                                               :error-code :zen-rate-limit
+                                               :structuredContent {:http_status 429}})]
+    (let [result (execution/run-registered-command execution/request "zen Hello")]
+      (get-in result [:data :unknownOutcome]) => true
+      (string/includes? (str (:value result)) "do not repeat this paid request") => true
+      (string/includes? (str (:value result)) "is rate-limited") => false)))
+
+(fact "Zen only recommends configuration repair for a confirmed configuration failure"
+  (with-redefs [ai/config (fn [] (ai/fail "zen-fixture-secret" :configuration-unavailable))]
+    (let [result (execution/run-registered-command execution/request "zen Hello")]
+      (string/includes? (str (:value result)) "configuration unavailable") => true
+      (string/includes? (str result) "zen-fixture-secret") => false)))
+
+(fact "invalid Zen options show usage without suggesting new credentials"
+  (with-redefs [ai/config (fn [] (throw (AssertionError. "No config read")))]
+    (let [result (execution/run-registered-command execution/request
+                   "zen --typo private input | echo must-not-run")]
+      (string/includes? (str (:value result)) "Usage: zen") => true
+      (string/includes? (str (:value result)) "Configure the zen") => false
+      (string/includes? (str result) "private input") => false)))
 
 (fact "ai supports Zen explicitly and through complete automatic discovery"
   (with-redefs [ai/config (constantly settings)

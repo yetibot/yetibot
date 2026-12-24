@@ -2,14 +2,18 @@
   "OpenCode Zen discovery and bounded, single-hop text inference."
   (:require [yetibot.api.ai :as api]
             [yetibot.api.mcp :as mcp]
+            [yetibot.api.ai-diagnostics :as diagnostics]
             [yetibot.api.opencode :as opencode]
             [yetibot.commands.ai :as ai]
             [yetibot.core.hooks :refer [cmd-hook]]
             [yetibot.models.ai-model-tools :as models]
             [yetibot.models.ai-context :as context]
             [yetibot.models.ai-inspection :as inspection]
+            [yetibot.models.ai-progress :as progress]
+            [yetibot.models.ai-tool-trace :as trace]
             [yetibot.models.ai-tool-policy :as policy]
             [yetibot.util.ai-status :as status]
+            [yetibot.util.ai-public :as public-result]
             [yetibot.util.ai-limits :as limits]
             [yetibot.util.ai-execution :as execution]
             [yetibot.models.ai-toolsets :as toolsets]))
@@ -27,31 +31,56 @@
   ([args unknown?] (failure args unknown? nil))
   ([args unknown? code] (failure args unknown? code nil))
   ([args unknown? code retry-seconds]
-  ;; Avoid core error decoration reflecting prompt prose or credentials.
-  (when-let [skip (:skip-next-n args)]
-    (reset! skip (count (:next-cmds args))))
-  (let [rejection (opencode/rejection-message code retry-seconds)
-        message
-        (cond
-          rejection rejection
-          (= code :conversation-unavailable)
-          "Could not read the conversation. No prompt was sent to the AI provider."
-          unknown?
-          (str "OpenCode Zen outcome could not be confirmed; "
-               "do not repeat this paid request.")
-          :else
-          (str "OpenCode Zen request did not run. Configure the zen AI "
-               "provider and API key; check current free-model availability, "
-               "options "
-               "and toolset access. Use zen models for available IDs."))]
-    {:result/value message
-     :result/data {:isError true :unknownOutcome (boolean unknown?)
-                   :error message}})))
+   (failure args unknown? code retry-seconds nil))
+  ([args unknown? code retry-seconds fields]
+   ;; Never reflect exception/provider prose, prompts, or credential-bearing IDs.
+   (when-let [skip (:skip-next-n args)]
+     (reset! skip (count (:next-cmds args))))
+   (let [code (when (contains? progress/failure-labels code) code)
+         http-status (diagnostics/status (:http_status fields))
+         details (cond-> (merge (diagnostics/safe-error-fields fields)
+                               {:provider "zen" :code (or code :unavailable)
+                                :unknownOutcome (boolean unknown?)})
+                   (integer? http-status) (assoc :http_status http-status))
+         rejection (opencode/rejection-message code retry-seconds)
+         message
+         (cond
+           unknown?
+           (str "OpenCode Zen outcome could not be confirmed; "
+                "do not repeat this paid request.")
+           (= code :model-ineligible)
+           (str "OpenCode Zen cannot use the selected model for text chat. "
+                "This adapter requires an advertised Chat Completions or Responses API. "
+                "No inference request was sent.")
+           (= code :conversation-unavailable)
+           "Could not read the conversation. No prompt was sent to the AI provider."
+           (= code :invalid-arguments) usage
+           rejection rejection
+           (integer? http-status)
+           (str "OpenCode Zen request failed (HTTP " http-status "). "
+                (trace/failure-reason details {}) " Not retried.")
+           (get progress/failure-labels code)
+           (str "OpenCode Zen request failed: " (get progress/failure-labels code) ".")
+           :else
+           (str "OpenCode Zen request failed; a specific cause was not retained. "
+                "Not retried."))]
+     (public-result/reviewed
+       {:result/value message
+        :result/data {:isError true :unknownOutcome (boolean unknown?)
+                      :error message}
+        :result/public-error details}))))
+
+(defn- exception-failure [args e]
+  (let [data (ex-data e)
+        diagnostic (:ai/diagnostic data)]
+    (failure args false (:ai/error-code data) nil
+             (assoc (diagnostics/safe-error-fields diagnostic)
+                    :http_status (:status diagnostic)))))
 
 (defn- provider! []
   (let [provider (api/provider (api/config) "zen")]
     (when-not (opencode/provider? provider)
-      (api/fail "Configure the OpenCode Zen provider first."))
+      (api/fail "Configure the OpenCode Zen provider first." :configuration-unavailable))
     provider))
 
 (defn models-cmd
@@ -60,7 +89,7 @@
   [{[_ options] :match :as args}]
   (try
     (when (and options (re-find #"\S" options))
-      (api/fail "Usage: zen models"))
+      (api/fail "Usage: zen models" :invalid-arguments))
     (let [models (api/models (provider!))]
       (let [data {:provider "zen"
                   :models (mapv #(hash-map :id %) models)}]
@@ -71,7 +100,7 @@
     (catch Exception e
       (if (and execution/*request* (= :policy-denied (:ai/error-code (ex-data e))))
         (throw e)
-        (failure args false)))))
+        (exception-failure args e)))))
 
 (defn- ask-prompt [{:keys [chat-source continuation-route] :as args} options]
   (try
@@ -79,11 +108,11 @@
           started (System/nanoTime)
           _ (when (or (:provider options) (:max-tool-calls options)
                       (:no-tools options))
-              (api/fail usage))
+              (api/fail usage :invalid-arguments))
           provider (provider!)
           _ (when-not (or (opencode/configured-key? (:key provider))
                           (:key-file provider))
-              (api/fail "Configure the Zen API key first."))
+              (api/fail "Configure the Zen API key first." :credentials-unavailable))
           config (merge (toolsets/select (mcp/config) (execution/inherited-toolset (:toolset options)))
                         (limits/effective options))
           _ (when continuation-route
@@ -109,7 +138,7 @@
       (if (:isError result)
         (or (ai/native-output-failure args result)
             (failure args (:unknownOutcome result) (:error-code result)
-                     (:retry-after-seconds result)))
+                     (:retry-after-seconds result) (:structuredContent result)))
         (let [provider (cond-> provider
                          (and (not (:model options))
                               (or (nil? (:model provider))
@@ -124,7 +153,7 @@
             (status/caption prepared
               (ai/native-text-result result)
               (/ (- (System/nanoTime) started) 1000000.0))))))
-    (catch Exception _ (failure args false))))
+    (catch Exception e (exception-failure args e))))
 
 (defn prompt-cmd
   "zen <prompt> # ask the configured or automatic verified-free Zen default
@@ -134,7 +163,7 @@
   {:yb/cat #{:ai}}
   [{:keys [match] :as args}]
   (try (ask-prompt args (ai/parse-prompt match usage))
-       (catch Exception _ (failure args false))))
+       (catch Exception _ (failure args false :invalid-arguments))))
 
 (defmethod execution/run-followup "zen" [route args]
   (ask-prompt (assoc args :continuation-route route)
