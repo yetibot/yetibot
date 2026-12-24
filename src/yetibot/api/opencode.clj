@@ -152,11 +152,122 @@
                      (string/includes? % (:key provider))))
        sort vec))
 
+(defn generate-content? [provider]
+  (= "generate-content" (:api provider)))
+
+(defn google-model-id?
+  "Path-safe model IDs only: no separators, dot segments, queries or controls."
+  [model]
+  (boolean (and (string? model)
+                (re-matches #"[A-Za-z0-9][A-Za-z0-9._-]{0,199}" model)
+                (not (string/includes? model "..")))))
+
+(defn google-endpoint
+  "Fixed known-origin GenerateContent URL, never a catalog base_url; nil when
+   the provider or model ID cannot be routed safely. Like catalog-provider,
+   only /inference/ configurations derive the /inference/ route: a legacy
+   /zen/v1 configuration is never silently redirected."
+  [provider model]
+  (when (and (provider? provider)
+             (.startsWith (.getPath (URI. ^String (:url provider))) "/inference/")
+             (google-model-id? model))
+    (str "https://opencode.ai/inference/google/v1beta/models/" model
+         ":generateContent")))
+
+(defn- unsupported-message! []
+  (throw (ex-info (str "Zen GenerateContent accepts text conversation messages "
+                       "only. No inference was sent.")
+                  {:ai/error true :ai/request-not-sent true})))
+
+(defn- message-text [{:keys [content]}]
+  (cond
+    (nil? content) ""
+    (string? content) content
+    (and (sequential? content)
+         (every? #(and (map? %) (= "text" (:type %)) (string? (:text %)))
+                 content))
+    (string/join "\n" (map :text content))
+    :else (unsupported-message!)))
+
+(def leading-context-text
+  "GenerateContent rejects contents that start with a model turn."
+  "(earlier conversation context)")
+
+(defn- coalesce
+  "Adjacent same-role turns (piped input, chat threads) become one entry."
+  [turns]
+  (reduce (fn [contents [role text]]
+            (let [part {:text text} previous (peek contents)]
+              (if (= role (:role previous))
+                (conj (pop contents) (update previous :parts conj part))
+                (conj contents {:role role :parts [part]}))))
+          [] turns))
+
+(defn google-request
+  "GenerateContent body for text turns. Never sends sampling parameters."
+  [messages max-output-tokens]
+  (let [turns (keep (fn [message]
+                      (when-not (and (map? message) (nil? (:type message)))
+                        (unsupported-message!))
+                      ;; Text-only adapter: never silently drop prior calls.
+                      ;; Only an absent or empty sequential tool_calls is text.
+                      (when (or (let [calls (:tool_calls message)]
+                                  (not (or (nil? calls)
+                                           (and (sequential? calls)
+                                                (empty? calls)))))
+                                (some? (:function_call message)))
+                        (unsupported-message!))
+                      (let [role (get {"system" :system "developer" :system
+                                       "user" "user" "assistant" "model"}
+                                      (:role message))
+                            text (message-text message)]
+                        (when-not role (unsupported-message!))
+                        (when-not (string/blank? text) [role text])))
+                    messages)
+        system (keep #(when (= :system (first %)) (second %)) turns)
+        contents (coalesce (filter #(string? (first %)) turns))
+        contents (if (= "model" (:role (first contents)))
+                   (into [{:role "user" :parts [{:text leading-context-text}]}]
+                         contents)
+                   contents)]
+    (when (empty? contents) (unsupported-message!))
+    (cond-> {:contents contents}
+      (seq system) (assoc :systemInstruction
+                          {:parts (mapv #(hash-map :text %) system)})
+      max-output-tokens (assoc :generationConfig
+                               {:maxOutputTokens max-output-tokens}))))
+
+(defn google-text
+  "Visible answer text only; thought parts never leak into the answer."
+  [body]
+  (let [parts (get-in body [:candidates 0 :content :parts])]
+    (when (sequential? parts)
+      (->> parts
+           (filter #(and (map? %) (not (:thought %)) (string? (:text %))))
+           (map :text) (string/join "")))))
+
+(defn without-thoughts
+  "Retained response data without thought text."
+  [body]
+  (cond-> body
+    (sequential? (:candidates body))
+    (update :candidates
+            (fn [candidates]
+              (mapv (fn [candidate]
+                      (if (sequential? (get-in candidate [:content :parts]))
+                        (update-in candidate [:content :parts]
+                                   #(filterv (fn [part] (not (and (map? part)
+                                                                  (:thought part))))
+                                             %))
+                        candidate)) candidates)))))
+
 (defn model-metadata
   "Closed text-adapter capabilities and USD/1M rates; never catalog URLs."
   [{:keys [id type modalities api cost] :as model}]
   (let [protocol (some #(when (map? (get api %)) (name %))
-                       [:responses :chat-completions])
+                       [:responses :chat-completions :generate-content])
+        protocol (when (or (not= "generate-content" protocol)
+                           (google-model-id? id)) protocol)
         text? (and (= "chat" type)
                    (some #{"text"} (:input modalities))
                    (some #{"text"} (:output modalities)))
@@ -190,9 +301,13 @@
                 priced? (assoc :input (bigdec input) :output (bigdec output)))}))
 
 (defn model-provider [provider record]
-  (when-not (= :chat (:interface record))
+  (when-not (and (= :chat (:interface record))
+                 (or (not= "generate-content"
+                           (get-in record [:schema-summary :api]))
+                     (google-endpoint provider (:id record))))
     (throw (ex-info
-             "Zen model needs a catalogued text Chat Completions or Responses API. No inference was sent."
+             (str "Zen model needs a catalogued text Chat Completions, Responses, "
+                  "or Google GenerateContent API. No inference was sent.")
              {:ai/error true :ai/request-not-sent true
               :ai/error-code :model-ineligible})))
   (when (and (:ai/verified-free provider)
@@ -201,9 +316,12 @@
              "This conversation's model is no longer verified free. No inference was sent."
              {:ai/error true :ai/request-not-sent true})))
   ;; Retain closed model metadata; never follow a remote host/base_url.
-  (assoc provider :api (get-in record [:schema-summary :api])
-                  ::selected-model (:id record) ::pricing (:pricing record)
-                  ::capacity/model record))
+  ;; The GenerateContent adapter is text-only: it never sends function tools.
+  (cond-> (assoc provider :api (get-in record [:schema-summary :api])
+                          ::selected-model (:id record) ::pricing (:pricing record)
+                          ::capacity/model record)
+    (= "generate-content" (get-in record [:schema-summary :api]))
+    (assoc :tool-calling false)))
 
 (defn model-prices
   "Public USD/1M text-token list rates. No credentials or advertised URLs.

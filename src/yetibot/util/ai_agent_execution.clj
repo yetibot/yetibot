@@ -116,7 +116,8 @@
   ;; reopening credentials or a cold catalog during definitive finalization.
   (let [raw (resolve-planner-provider planner)
         candidates (if (opencode/provider? raw)
-                     [raw (assoc raw :api "responses") (assoc raw :api "chat-completions")]
+                     [raw (assoc raw :api "responses") (assoc raw :api "chat-completions")
+                      (assoc raw :api "generate-content")]
                      [raw])]
     (or (some #(when (= (:signature planner) (execution/provider-signature %)) %) candidates)
         (denied!))))
@@ -233,9 +234,7 @@
                        (some #{(:provider-signature attrs)}
                              (map execution/provider-signature
                                   [prepared (assoc prepared :native-tools []) (dissoc prepared :native-tools)]))
-                       (= (str (string/replace (:url prepared) #"/+$" "")
-                               (if (ai/responses? prepared) "/responses" "/chat/completions"))
-                          (:endpoint attrs)))
+                       (= (ai/endpoint prepared (:model attrs)) (:endpoint attrs)))
         actual (if app-wire? prepared (native-wire-provider attrs))
         cap (if (map? (:output-cap attrs)) (get-in attrs [:output-cap :value]) (:output-cap attrs))
         key (str (if app-wire? "app:" "native:") (:provider attrs))
@@ -1006,7 +1005,7 @@
                                    (execution/provider-signature (:provider prepared)))
                                 (and (opencode/provider? (:provider prepared))
                                      (= (:model prepared) (::opencode/selected-model (:provider prepared)))
-                                     (#{"responses" "chat-completions"} (get-in prepared [:provider :api]))
+                                     (#{"responses" "chat-completions" "generate-content"} (get-in prepared [:provider :api]))
                                      (= (::ai/configured-signature (meta (:provider prepared)))
                                         (execution/provider-signature configured))
                                      (= (execution/provider-signature (dissoc configured :api))
@@ -1199,9 +1198,7 @@
                       (when-not (and prepared (= "text" (:operation attrs))
                                      (= (:name provider) (:provider attrs)) (= model (:model attrs))
                                      (= (execution/provider-signature prepared) (:provider-signature attrs))
-                                     (= (str (string/replace (:url prepared) #"/+$" "")
-                                             (if (ai/responses? prepared) "/responses" "/chat/completions"))
-                                        (:endpoint attrs))
+                                     (= (ai/endpoint prepared model) (:endpoint attrs))
                                      (integer? cap) (<= 1 cap (:generation-limit request))
                                      ;; Once configured, revocation is never absence.
                                      (if configured

@@ -31,7 +31,7 @@
   (if (sequential? values) (count (take limit values)) 0))
 
 (defn context [provider path form stage]
-  (let [input (or (:input form) (:messages form))
+  (let [input (or (:input form) (:messages form) (:contents form))
         items (cond
                 (string? input) [{:type "message"}]
                 (sequential? input) (take 256 input)
@@ -41,14 +41,18 @@
                "function_call_output" :function-call-output
                "web_search_call" :web-search "x_search_call" :x-search}
         item-kind #(if (and (map? %) (nil? (:type %))
-                           (contains? #{"system" "user" "assistant" "tool"}
+                           (contains? #{"system" "user" "assistant" "tool"
+                                        "model"}
                                       (:role %)))
                      :message (tag kinds (:type %) :unrecognized))]
     {:stage (tag {:initial :initial :follow-up :follow-up
                   :delegation :delegation} stage :unrecognized)
-     :endpoint (tag {"/responses" :responses
-                     "/chat/completions" :chat-completions
-                     "/models" :models} path :unrecognized)
+     :endpoint (if (and (string? path) (<= (count path) 512)
+                        (.endsWith ^String path ":generateContent"))
+                 :generate-content
+                 (tag {"/responses" :responses
+                       "/chat/completions" :chat-completions
+                       "/models" :models} path :unrecognized))
      :stream? (true? (:stream form))
      :provider (tag {"grok" :grok "xai" :grok "openai" :openai
                      "cloudflare" :cloudflare "zen" :zen}

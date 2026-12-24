@@ -12,6 +12,31 @@
 (def ^:private amount? usage/amount?)
 (def ^:private tokens? usage/counter?)
 
+(defn- google-usage [body]
+  (when (and (nil? (:usage body)) (nil? (get-in body [:result :usage]))
+             (map? (:usageMetadata body)))
+    (:usageMetadata body)))
+
+(defn- google-output
+  "Gemini bills thoughts as output; candidatesTokenCount excludes them."
+  [usage]
+  (let [visible (:candidatesTokenCount usage) thoughts (:thoughtsTokenCount usage)]
+    (when (and (or (tokens? visible) (tokens? thoughts))
+               (every? #(or (nil? %) (tokens? %)) [visible thoughts]))
+      (let [total (+ (or visible 0) (or thoughts 0))]
+        (when (tokens? total) total)))))
+
+(defn tokens
+  "Native counters, with Gemini thoughts included in output tokens."
+  [body]
+  (let [counters (usage/tokens body)]
+    (if-let [google (google-usage body)]
+      ;; Never fall back to the visible-only count when the sum is invalid.
+      (if-let [output (google-output google)]
+        (assoc counters :output_tokens output)
+        (dissoc counters :output_tokens))
+      counters)))
+
 (defn- xai? [provider]
   (try
     (let [u (URI. ^String (:url provider))]
@@ -63,7 +88,7 @@
        :kind :reported :scope :token-usage :turns 1})))
 
 (defn turn [provider model body]
-  (let [usage (when (map? (:usage body)) (:usage body))]
+  (let [usage (or (when (map? (:usage body)) (:usage body)) (google-usage body))]
     (cond
       (workers-ai? provider) (workers-usage model usage)
       (and (xai? provider) (contains? usage :cost_in_usd_ticks))
@@ -95,8 +120,10 @@
       (and (= "zen" (:name provider)) (zen/provider? provider)
            (= model (::zen/selected-model provider)))
       (let [{:keys [input output]} (::zen/pricing provider)
-            in (or (:input_tokens usage) (:prompt_tokens usage))
-            out (or (:output_tokens usage) (:completion_tokens usage))]
+            in (or (:input_tokens usage) (:prompt_tokens usage)
+                   (:promptTokenCount usage))
+            out (or (:output_tokens usage) (:completion_tokens usage)
+                    (google-output usage))]
         ;; Fresh catalog base rates are partial estimates, not invoices;
         ;; cached tiers, tool fees and discounts are deliberately not invented.
         (when (and (every? amount? [input output])
@@ -111,7 +138,7 @@
   "Per-wire receipt only. Never record a parent answer's accumulated caption."
   [provider model body]
   (let [cost (turn provider model body)]
-    (cond-> (usage/tokens body)
+    (cond-> (tokens body)
       (and (amount? (:usd cost)) (#{:reported :estimate} (:kind cost)))
       (assoc :usd (:usd cost) :cost_kind (name (:kind cost))))))
 

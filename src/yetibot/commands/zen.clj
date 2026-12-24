@@ -50,8 +50,8 @@
                 "do not repeat this paid request.")
            (= code :model-ineligible)
            (str "OpenCode Zen cannot use the selected model for text chat. "
-                "This adapter requires an advertised Chat Completions or Responses API. "
-                "No inference request was sent.")
+                "This adapter requires an advertised Chat Completions, Responses, "
+                "or Google GenerateContent API. No inference request was sent.")
            (= code :conversation-unavailable)
            "Could not read the conversation. No prompt was sent to the AI provider."
            (= code :invalid-arguments) usage
