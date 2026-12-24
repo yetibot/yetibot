@@ -673,7 +673,7 @@
     :cost {:text {:input {:price 0.3M} :output {:price 1.2M}}}}
    {:id "c-native-only" :type "chat"
     :modalities {:input ["text"] :output ["text"]}
-    :api {:generate-content {:base_url "https://ignored.invalid"}}
+    :api {:messages {:base_url "https://ignored.invalid"}}
     :cost {:text {:input {:price 0.3M} :output {:price 1.2M}}}}])
 
 (defn with-zen-catalog [f]

@@ -69,6 +69,17 @@
 (defn responses? [provider]
   (= "responses" (:api provider)))
 
+(def generate-content? opencode/generate-content?)
+
+(defn endpoint
+  "Actual inference URL. Zen GenerateContent uses a fixed known origin, or nil
+   for an unsafe model ID."
+  [provider model]
+  (if (generate-content? provider)
+    (opencode/google-endpoint provider model)
+    (str (string/replace (:url provider) #"/+$" "")
+         (if (responses? provider) "/responses" "/chat/completions"))))
+
 (defn tool-calling? [provider]
   (not (contains? #{false "false"} (:tool-calling provider))))
 (s/def ::providers
@@ -186,7 +197,9 @@
                                   "@")
                             "default")))
             response (method
-                      (str (string/replace (:url provider) #"/+$" "") path)
+                      ;; Only host-derived fixed endpoints are absolute.
+                      (if (string/starts-with? path "https://") path
+                        (str (string/replace (:url provider) #"/+$" "") path))
                       (merge {:as (if progress :stream :json)
                               :throw-exceptions false
                               :conn-timeout 5000
@@ -465,6 +478,13 @@
             (fail (str "OpenCode Zen requires an API key. Configure the "
                        "provider's key or key-file; model discovery is public.")))
         responses-api? (responses? provider)
+        google? (generate-content? provider)
+        url (endpoint provider model)
+        _ (when-not url
+            (throw (ex-info (str "Zen model cannot be routed to the Google "
+                                 "GenerateContent API. No inference was sent.")
+                            {:ai/error true :ai/request-not-sent true
+                             :ai/error-code :model-ineligible})))
         progress (when (and responses-api? (fn? (:on-progress options)))
                    {:callback (:on-progress options)
                     :config (update (:progress-config options {}) :secrets
@@ -487,35 +507,40 @@
                  {:model model
                   :messages (if (cloudflare/provider-account provider)
                               (cloudflare-messages messages) messages)})]
-    (let [path (if responses-api? "/responses" "/chat/completions")
-          form (merge
-                     (cond-> params
-                       progress (assoc :stream true)
-                       (:max-output-tokens options)
-                       (assoc (cond
-                                responses-api? :max_output_tokens
-                                (or (cloudflare/provider-account provider)
-                                    (opencode/provider? provider)) :max_tokens
-                                :else :max_completion_tokens)
-                              (:max-output-tokens options)))
-                     (cond-> (select-keys options [:tools :tool_choice])
-                       ;; Responses rejects tool_choice with no tools.
-                       (or (= "omit" (:tool-choice provider))
-                           (and responses-api? (empty? (:tools options))))
-                       (dissoc :tool_choice)
-                       ;; Stateless Workers AI rejects empty tool fields.
-                       (and (cloudflare/provider-account provider)
-                            (empty? (:tools options)))
-                       (dissoc :tools :tool_choice)))
+    (let [path (cond responses-api? "/responses" google? url
+                     :else "/chat/completions")
+          form (if google?
+                 ;; Text-only adapter: no tools or sampling parameters.
+                 (opencode/google-request messages (:max-output-tokens options))
+                 (merge
+                   (cond-> params
+                     progress (assoc :stream true)
+                     (:max-output-tokens options)
+                     (assoc (cond
+                              responses-api? :max_output_tokens
+                              (or (cloudflare/provider-account provider)
+                                  (opencode/provider? provider)) :max_tokens
+                              :else :max_completion_tokens)
+                            (:max-output-tokens options)))
+                   (cond-> (select-keys options [:tools :tool_choice])
+                     ;; Responses rejects tool_choice with no tools.
+                     (or (= "omit" (:tool-choice provider))
+                         (and responses-api? (empty? (:tools options))))
+                     (dissoc :tool_choice)
+                     ;; Stateless Workers AI rejects empty tool fields.
+                     (and (cloudflare/provider-account provider)
+                          (empty? (:tools options)))
+                     (dissoc :tools :tool_choice))))
           body
           (try
             (usage/capture!
               {:provider (:name provider) :model model :operation "text"
                :secrets [(:key provider)]
-               :endpoint (str (string/replace (:url provider) #"/+$" "") path)
+               :endpoint url
                :provider-signature (execution/provider-signature provider)
                :output-cap (or (:max_output_tokens form) (:max_completion_tokens form)
-                               (:max_tokens form))}
+                               (:max_tokens form)
+                               (get-in form [:generationConfig :maxOutputTokens]))}
               (fn []
                 (request
                   client/post provider
@@ -541,8 +566,12 @@
 (defn message
   "Normalize only client-side function calls; native searches run at xAI."
   [provider body]
-  (if-not (responses? provider)
+  (cond
+    (generate-content? provider)
+    {:role "assistant" :content (opencode/google-text body) :tool_calls []}
+    (not (responses? provider))
     (get-in body [:choices 0 :message])
+    :else
     (do
       (when-not (and (= "completed" (:status body))
                      (sequential? (:output body)))
@@ -588,19 +617,14 @@
                                          (assoc (ex-data e)
                                                 :ai/cost accounting)))))]
          (when-not (nonblank-string? text)
-           (if (or (responses? provider)
+           (if (or (responses? provider) (generate-content? provider)
                    (and (= "stop" (get-in body [:choices 0 :finish_reason]))
                         (map? (get-in body [:choices 0 :message]))
                         (contains? (get-in body [:choices 0 :message]) :content)
                         (or (nil? text) (string? text))))
              (outcome/fail! :no-answer provider model body options)
-             ;; A malformed successful payload is not proof of a terminal
-             ;; provider outcome. Preserve its receipt without replaying it.
-             (let [details (outcome/details provider model body options)]
-               (diagnostics/emit! (assoc details :failure :invalid-output))
-               (throw (ex-info "The AI provider returned an invalid text response."
-                               {:ai/error true :ai/response details
-                                :ai/cost accounting})))))
+             (outcome/invalid! provider model body options)))
          {:result/value text
           :result/data (cond-> (dissoc body :ai/cost :ai/accounting)
+                         (generate-content? provider) opencode/without-thoughts
                          accounting (assoc :ai/cost accounting))})))))
